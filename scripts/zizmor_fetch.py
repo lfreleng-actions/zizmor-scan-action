@@ -224,6 +224,7 @@ def extract_from_tarball(archive: Path, bindir: Path) -> Path:
         EOFError,
         gzip.BadGzipFile,
         ValueError,
+        RecursionError,
         zlib.error,
     ) as exc:
         raise VerificationError(

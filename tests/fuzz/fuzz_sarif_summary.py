@@ -3,6 +3,7 @@
 """Fuzz SARIF parsing, Markdown rows, and workflow-command annotations."""
 
 import contextlib
+import html
 import importlib.util
 import io
 import json
@@ -12,7 +13,7 @@ import tempfile
 from pathlib import Path
 from types import ModuleType
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 MAX_INPUT = 65_536
 MAX_JSON_NESTING = 128
@@ -64,6 +65,23 @@ def _markdown_cell(value: object) -> str:
         .replace("\r", " ")
         .replace("\n", " ")
     )
+
+
+def _code_label(value: object) -> str:
+    text = str(value).replace("\r", " ").replace("\n", " ")
+    escaped: list[str] = []
+    for char in text:
+        code = ord(char)
+        if (
+            33 <= code <= 47
+            or 58 <= code <= 64
+            or 91 <= code <= 96
+            or 123 <= code <= 126
+        ):
+            escaped.append(f"&#x{code:X};")
+        else:
+            escaped.append(html.escape(char, quote=False))
+    return "<code>" + "".join(escaped) + "</code>"
 
 
 def _workflow_data(value: object) -> str:
@@ -141,6 +159,8 @@ def _expected_findings(data: bytes) -> list[dict[str, Any]] | None:
                 rule = _mapping(raw_rule)
                 rule_meta[_text(rule.get("id", ""))] = rule
             for raw_result in _array(run.get("results")):
+                if not isinstance(raw_result, dict):
+                    raise ValueError
                 result = _mapping(raw_result)
                 rule_id = _text(result.get("ruleId", "?"))
                 level = result.get("level")
@@ -216,17 +236,22 @@ def check_sarif_contract(
             label = posixpath.basename(file) or file
             if finding["line"]:
                 label += f":{finding['line']}"
-            location = f"`{label}`"
+            code_label = _code_label(label)
+            anchor = f"#L{finding['line']}" if finding["line"] else ""
+            location = (
+                f"[{code_label}](https://github.com/org/repo/blob/"
+                f"{'a' * 40}/{quote(file)}{anchor})"
+            )
         message = _markdown_cell(finding["msg"])
         if len(message) > 200:
             message = message[:197] + "..."
         expected_rows.append(
             "| "
             + _markdown_cell(severity)
-            + " | `"
-            + _markdown_cell(rule)
-            + "` | "
-            + _markdown_cell(location)
+            + " | "
+            + _code_label(rule)
+            + " | "
+            + location
             + " | "
             + message
             + " |"
@@ -306,7 +331,12 @@ def test_one_input(data: bytes) -> None:
             raise AssertionError("invalid SARIF was accepted")
         rendered = SUMMARY._render_findings_table(
             findings,
-            {"top_n": len(findings), "repo": "", "sha": "", "server": ""},
+            {
+                "top_n": len(findings),
+                "repo": "org/repo",
+                "sha": "a" * 40,
+                "server": "https://github.com",
+            },
         )
         divider = next(
             (index for index, line in enumerate(rendered) if line.startswith("| ---")),
@@ -339,7 +369,31 @@ def seed_inputs() -> list[bytes]:
                                 }
                             }
                         ],
-                    }
+                    },
+                    {
+                        "ruleId": "zizmor/back\\slash",
+                        "level": "warning",
+                        "message": {"text": "backslash label"},
+                        "locations": [
+                            {
+                                "physicalLocation": {
+                                    "artifactLocation": {"uri": "dir/a\\b.yml"}
+                                }
+                            }
+                        ],
+                    },
+                    {
+                        "ruleId": "zizmor/rule*name*",
+                        "level": "warning",
+                        "message": {"text": "punctuation label"},
+                        "locations": [
+                            {
+                                "physicalLocation": {
+                                    "artifactLocation": {"uri": r"dir/a\*b]c.yml"}
+                                }
+                            }
+                        ],
+                    },
                 ]
             }
         ]
@@ -395,6 +449,7 @@ def seed_inputs() -> list[bytes]:
         b"{",
         b'{"runs":[1]}',
         b'{"runs":[null]}',
+        b'{"runs":[{"results":[null]}]}',
         b"[]",
         b"null",
         b'{"runs":[{"results":[{"ruleId":"x","message":{"text":"\\ud800"}}]}]}',

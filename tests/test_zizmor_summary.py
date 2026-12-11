@@ -204,6 +204,45 @@ class AnnotateTest(unittest.TestCase):
         self.assertEqual(len(re.findall(r"(?<!\\)\|", rows[0])), 5)
         self.assertNotRegex(rows[0], r"[\r\n]")
 
+    def test_code_labels_preserve_backslashes(self) -> None:
+        mod = load_summary_module()
+        sarif = {
+            "runs": [
+                {
+                    "results": [
+                        {
+                            "ruleId": r"zizmor/rule\name",
+                            "message": {"text": "message"},
+                            "locations": [
+                                {
+                                    "physicalLocation": {
+                                        "artifactLocation": {
+                                            "uri": r"directory/a\b.yml"
+                                        }
+                                    }
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.sarif"
+            path.write_text(json.dumps(sarif), encoding="utf-8")
+            findings, _, _ = mod._load_findings(path)
+        rows = mod._render_findings_table(
+            findings,
+            {
+                "top_n": 10,
+                "repo": "org/repo",
+                "sha": "a" * 40,
+                "server": "https://github.com",
+            },
+        )
+        self.assertIn("<code>rule&#x5C;name</code>", rows[-1])
+        self.assertIn("[<code>a&#x5C;b&#x2E;yml</code>](", rows[-1])
+
     def test_untrusted_line_number_cannot_emit_an_extra_workflow_command(self) -> None:
         mod = load_summary_module()
         sarif = {
@@ -262,7 +301,13 @@ class AnnotateTest(unittest.TestCase):
 
     def test_wrong_json_shapes_raise_value_error(self) -> None:
         mod = load_summary_module()
-        test_data: tuple[object, ...] = ([], {"runs": [1]}, {"runs": [None]}, None)
+        test_data: tuple[object, ...] = (
+            [],
+            {"runs": [1]},
+            {"runs": [None]},
+            None,
+            {"runs": [{"results": [None]}]},
+        )
         for data in test_data:
             with self.subTest(data=data), tempfile.TemporaryDirectory() as tmp:
                 path = Path(tmp) / "report.sarif"
@@ -296,7 +341,6 @@ class AnnotateTest(unittest.TestCase):
         self.assertEqual(len(findings), 1)
         self.assertEqual(findings[0]["level"], "warning")
 
-    @unittest.expectedFailure
     def test_code_labels_escape_markdown_punctuation_and_preserve_links(self) -> None:
         mod = load_summary_module()
         sarif = {

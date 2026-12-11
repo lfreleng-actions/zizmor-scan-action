@@ -77,9 +77,34 @@ class FuzzHarnessTests(unittest.TestCase):
                 archives._exercise(data, "tar")
                 extractor.assert_called_once()
 
+    def test_malformed_archives_require_documented_rejection(self) -> None:
+        archives = load_harness("fuzz_archives.py")
+        for kind, extractor_name, data in (
+            ("tar", "extract_from_tarball", b"not an archive"),
+            ("wheel", "extract_from_wheel", b"not an archive"),
+        ):
+            with self.subTest(kind=kind):
+                with patch.object(
+                    archives.FETCH, extractor_name, return_value=None
+                ) as extractor:
+                    with self.assertRaises(AssertionError):
+                        archives._exercise(data, kind)
+                    extractor.assert_called_once()
+
     def test_malformed_sparse_pax_reaches_the_extractor(self) -> None:
         archives = load_harness("fuzz_archives.py")
         seed = archives._malformed_sparse_pax_seed()
+        with patch.object(
+            archives.FETCH,
+            "extract_from_tarball",
+            wraps=archives.FETCH.extract_from_tarball,
+        ) as extractor:
+            archives._exercise(seed, "tar")
+        extractor.assert_called_once()
+
+    def test_deep_pax_recursion_is_rejected_by_the_extractor(self) -> None:
+        archives = load_harness("fuzz_archives.py")
+        seed = archives._recursive_pax_seed()
         with patch.object(
             archives.FETCH,
             "extract_from_tarball",
@@ -157,17 +182,16 @@ class FuzzHarnessTests(unittest.TestCase):
             binary.write_bytes(b"expected")
             with self.assertRaises(AssertionError):
                 archives.check_archive_result(
-                    b"expected", Path(tmp) / "wrong", bindir, (), ()
+                    b"expected", Path(tmp) / "wrong", False, bindir, (), ()
                 )
             before = archives._snapshot_outside(guard, bindir)
             (guard / "escaped").write_bytes(b"unexpected")
             after = archives._snapshot_outside(guard, bindir)
             with self.assertRaises(AssertionError):
                 archives.check_archive_result(
-                    b"expected", binary, bindir, before, after
+                    b"expected", binary, False, bindir, before, after
                 )
 
-    @unittest.expectedFailure
     def test_wheel_oracle_accepts_only_recursion_limit_rejection(self) -> None:
         wheel = load_harness("fuzz_uv_lock_wheel.py")
         expected = ("https://files.pythonhosted.org/a.whl", "0" * 64)

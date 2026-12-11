@@ -54,6 +54,7 @@ def _expected_member(archive_path: Path, kind: str) -> bytes | None:
             EOFError,
             gzip.BadGzipFile,
             ValueError,
+            RecursionError,
             zlib.error,
         ):
             return None
@@ -190,7 +191,14 @@ def _within_budget(archive_path: Path, kind: str) -> bool:
                     if member.isfile() and Path(member.name).name == BINARY_NAME:
                         if member.size > MAX_MEMBER_SIZE:
                             return False
-        except (tarfile.TarError, EOFError, OSError, ValueError, zlib.error):
+        except (
+            tarfile.TarError,
+            EOFError,
+            OSError,
+            ValueError,
+            RecursionError,
+            zlib.error,
+        ):
             return True
         return True
 
@@ -257,6 +265,7 @@ def _tar_headers_within_budget(content: bytes) -> bool:
 def check_archive_result(
     expected: bytes | None,
     actual: Path | None,
+    rejected: bool,
     bindir: Path,
     before: tuple[tuple[str, bytes], ...],
     after: tuple[tuple[str, bytes], ...],
@@ -265,6 +274,10 @@ def check_archive_result(
         raise AssertionError("archive extraction changed a path outside bindir")
     entries = list(bindir.iterdir())
     if expected is None:
+        if not rejected:
+            raise AssertionError(
+                "an invalid archive did not raise its documented error"
+            )
         if actual is not None or entries:
             raise AssertionError("a rejected archive left an extracted file")
         return
@@ -289,17 +302,21 @@ def _exercise(data: bytes, kind: str) -> None:
         before = _snapshot_outside(guard, bindir)
         expected = _expected_member(archive_path, kind)
         if kind == "tar":
+            rejected = False
             try:
                 actual = FETCH.extract_from_tarball(archive_path, bindir)
             except FETCH.VerificationError:
+                rejected = True
                 actual = None
         else:
+            rejected = False
             try:
                 actual = FETCH.extract_from_wheel(archive_path, VERSION, bindir)
             except FETCH.FetchError:
+                rejected = True
                 actual = None
         after = _snapshot_outside(guard, bindir)
-        check_archive_result(expected, actual, bindir, before, after)
+        check_archive_result(expected, actual, rejected, bindir, before, after)
 
 
 def test_one_input(data: bytes) -> None:
@@ -360,6 +377,14 @@ def _bad_gzip_crc(data: bytes) -> bytes:
 
 def _malformed_tar_seed() -> bytes:
     return gzip.compress(b"not a tar archive", mtime=0)
+
+
+def _recursive_pax_seed(count: int = 1500) -> bytes:
+    pax_header = tarfile.TarInfo("PaxHeader")
+    pax_header.type = tarfile.XHDTYPE
+    headers = pax_header.tobuf(format=tarfile.PAX_FORMAT) * count
+    final_member = gzip.decompress(_tar_seed(b"nested PAX seed"))
+    return gzip.compress(headers + final_member, mtime=0)
 
 
 def _wheel_seed(content: bytes) -> bytes:
@@ -431,6 +456,7 @@ def seed_inputs() -> list[bytes]:
         _negative_tar_seed(),
         _oversized_pax_seed(),
         _malformed_sparse_pax_seed(),
+        _recursive_pax_seed(),
         _bad_gzip_crc(_oversized_tar_seed()),
         _oversized_bzip2_wheel_seed(),
         b"not an archive",

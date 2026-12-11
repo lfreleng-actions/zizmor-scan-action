@@ -21,9 +21,11 @@ Configuration is read from the environment:
   listing or the exit code (the action passes ``true`` by default)
 """
 
+import html
 import json
 import os
 import re
+import string
 import sys
 from collections import Counter
 from pathlib import Path
@@ -83,11 +85,12 @@ def _render_link(file: str, line: int | None, repo: str, sha: str, server: str) 
         return ""
     short = basename(file) or file
     label = short + (f":{line}" if line else "")
+    code_label = _render_code_label(label)
     if not repo or not sha:
-        return f"`{label}`"
+        return code_label
     anchor = f"#L{line}" if line else ""
     url = f"{server}/{repo}/blob/{sha}/{quote(file)}{anchor}"
-    return f"[`{label}`]({url})"
+    return f"[{code_label}]({url})"
 
 
 def _result_level(result: dict[str, Any], meta: dict[str, Any]) -> str:
@@ -193,6 +196,8 @@ def _load_findings(
             rule_meta[_sarif_text(rule.get("id", ""))] = rule
         results = _as_list(run.get("results"), "results")
         for raw_result in results:
+            if not isinstance(raw_result, dict):
+                raise ValueError("SARIF result must be an object")
             result = _as_mapping(raw_result, "result")
             rid = _sarif_text(result.get("ruleId", "?"))
             level = _result_level(result, rule_meta.get(rid) or {})
@@ -313,7 +318,7 @@ def _render_breakdowns(
     out.extend(["", "## Counts by rule", "", "| Rule | Count |"])
     out.append("| --- | ---: |")
     for rid, n in rule_counts.most_common():
-        out.append(f"| `{strip_rule_prefix(rid)}` | {n} |")
+        out.append(f"| {_render_code_label(strip_rule_prefix(rid))} | {n} |")
     out.append("")
     return out
 
@@ -334,12 +339,20 @@ def _render_findings_table(findings: list[Finding], ctx: dict[str, Any]) -> list
         msg = _escape_markdown_cell(f["msg"])
         if len(msg) > MAX_MSG_LEN:
             msg = msg[: MAX_MSG_LEN - 3] + "..."
-        rule_short = _escape_markdown_cell(strip_rule_prefix(f["rule"]))
-        loc = _escape_markdown_cell(
-            _render_link(f["file"], f["line"], ctx["repo"], ctx["sha"], ctx["server"])
-        )
-        out.append(f"| {label} | `{rule_short}` | {loc} | {msg} |")
+        rule_short = _render_code_label(strip_rule_prefix(f["rule"]))
+        loc = _render_link(f["file"], f["line"], ctx["repo"], ctx["sha"], ctx["server"])
+        out.append(f"| {label} | {rule_short} | {loc} | {msg} |")
     return out
+
+
+def _render_code_label(value: object) -> str:
+    """Render untrusted code-label text with Markdown punctuation encoded."""
+    text = str(value).replace("\r", " ").replace("\n", " ")
+    escaped = "".join(
+        f"&#x{ord(char):X};" if char in string.punctuation else html.escape(char)
+        for char in text
+    )
+    return f"<code>{escaped}</code>"
 
 
 def _escape_markdown_cell(value: object) -> str:

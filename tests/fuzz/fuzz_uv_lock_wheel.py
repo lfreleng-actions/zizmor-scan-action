@@ -95,6 +95,8 @@ def check_wheel_result(
         if not isinstance(actual, fetch_error):
             raise AssertionError("an invalid wheel pin was accepted")
         return
+    if isinstance(actual, fetch_error) and isinstance(actual.__cause__, RecursionError):
+        return
     if not isinstance(actual, tuple) or type(actual) is not tuple or len(actual) != 2:
         raise AssertionError("wheel selection returned a value of the wrong type")
     if type(actual[0]) is not str or type(actual[1]) is not str:
@@ -144,6 +146,7 @@ def seed_inputs() -> list[bytes]:
         malformed_wheel_entry.encode(),
         oversized_integer,
         nested_toml,
+        nested_toml + b"\n" + valid.encode(),
         b"not toml =",
     ]
 
