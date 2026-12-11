@@ -45,6 +45,7 @@ WARN_CMD = {
     "none": "notice",
 }
 MAX_MSG_LEN = 200
+MAX_JSON_NESTING = 128
 
 Finding = dict[str, Any]
 
@@ -93,48 +94,115 @@ def _result_level(result: dict[str, Any], meta: dict[str, Any]) -> str:
     """Resolve a result's level, falling back to the rule default."""
     level = result.get("level")
     if level:
-        return str(level)
-    default_cfg = meta.get("defaultConfiguration") or {}
-    return str(default_cfg.get("level", "warning"))
+        return _sarif_text(level)
+    default_cfg = _as_mapping(meta.get("defaultConfiguration"), "defaultConfiguration")
+    return _sarif_text(default_cfg.get("level", "warning"))
+
+
+def _as_mapping(value: Any, field: str) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError(f"SARIF {field} must be an object")
+    return value
+
+
+def _as_list(value: Any, field: str) -> list[Any]:
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise ValueError(f"SARIF {field} must be an array")
+    return value
+
+
+def _sarif_text(value: Any) -> str:
+    text = str(value)
+    if any(0xD800 <= ord(char) <= 0xDFFF for char in text):
+        raise ValueError("SARIF text contains an unpaired surrogate")
+    return text
+
+
+def _line_number(value: Any) -> int | None:
+    if type(value) is int and value > 0:
+        return value
+    return None
 
 
 def _result_location(
     result: dict[str, Any],
 ) -> tuple[str, int | None, int | None]:
     """Extract (file, line, endline) from a SARIF result."""
-    locations = result.get("locations") or [{}]
-    ploc = locations[0].get("physicalLocation") or {}
-    artifact = ploc.get("artifactLocation") or {}
-    region = ploc.get("region") or {}
-    line = region.get("startLine")
-    endline = region.get("endLine") or line
-    return artifact.get("uri", ""), line, endline
+    locations = _as_list(result.get("locations"), "locations")
+    location = _as_mapping(locations[0], "location") if locations else {}
+    ploc = _as_mapping(location.get("physicalLocation"), "physicalLocation")
+    artifact = _as_mapping(ploc.get("artifactLocation"), "artifactLocation")
+    region = _as_mapping(ploc.get("region"), "region")
+    line = _line_number(region.get("startLine"))
+    endline = _line_number(region.get("endLine")) or line
+    return _sarif_text(artifact.get("uri", "")), line, endline
+
+
+def _json_nesting_exceeds_limit(text: str) -> bool:
+    depth = 0
+    in_string = False
+    escaped = False
+    for char in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+        elif char == '"':
+            in_string = True
+        elif char in "[{":
+            depth += 1
+            if depth > MAX_JSON_NESTING:
+                return True
+        elif char in "]}":
+            depth -= 1
+    return False
 
 
 def _load_findings(
     sarif_path: Path,
 ) -> tuple[list[Finding], Counter[str], Counter[str]]:
-    """Parse SARIF and return (findings, level_counts, rule_counts)."""
+    """Parse SARIF; invalid shapes and nesting beyond 128 levels raise ValueError."""
     with sarif_path.open() as fh:
-        data = json.load(fh)
+        text = fh.read()
+    if _json_nesting_exceeds_limit(text):
+        raise ValueError("SARIF nesting exceeds 128 levels")
+    data = json.loads(text)
 
+    if not isinstance(data, dict):
+        raise ValueError("SARIF document must be an object")
+    document = _as_mapping(data, "document")
+    runs = _as_list(document.get("runs", []), "runs")
     findings: list[Finding] = []
-    rule_meta: dict[str, Any] = {}
-    for run in data.get("runs", []):
-        tool = run.get("tool") or {}
-        driver = tool.get("driver") or {}
-        for rule in driver.get("rules", []):
-            rule_meta[rule.get("id", "")] = rule
-        for result in run.get("results", []):
-            rid = result.get("ruleId", "?")
+    for raw_run in runs:
+        if not isinstance(raw_run, dict):
+            raise ValueError("SARIF run must be an object")
+        rule_meta: dict[str, Any] = {}
+        run = _as_mapping(raw_run, "run")
+        tool = _as_mapping(run.get("tool"), "tool")
+        driver = _as_mapping(tool.get("driver"), "driver")
+        rules = _as_list(driver.get("rules"), "rules")
+        for raw_rule in rules:
+            rule = _as_mapping(raw_rule, "rule")
+            rule_meta[_sarif_text(rule.get("id", ""))] = rule
+        results = _as_list(run.get("results"), "results")
+        for raw_result in results:
+            result = _as_mapping(raw_result, "result")
+            rid = _sarif_text(result.get("ruleId", "?"))
             level = _result_level(result, rule_meta.get(rid) or {})
-            message = result.get("message") or {}
+            message = _as_mapping(result.get("message"), "message")
             file, line, endline = _result_location(result)
             findings.append(
                 {
                     "rule": rid,
                     "level": level,
-                    "msg": str(message.get("text", "")).strip(),
+                    "msg": _sarif_text(message.get("text", "")).strip(),
                     "file": file,
                     "line": line,
                     "endline": endline,
@@ -262,14 +330,27 @@ def _render_findings_table(findings: list[Finding], ctx: dict[str, Any]) -> list
     out.append("| Severity | Rule | Location | Message |")
     out.append("| --- | --- | --- | --- |")
     for f in shown:
-        label = LEVEL_LABEL.get(f["level"], f["level"])
-        msg = f["msg"].replace("|", "\\|").replace("\n", " ")
+        label = _escape_markdown_cell(LEVEL_LABEL.get(f["level"], f["level"]))
+        msg = _escape_markdown_cell(f["msg"])
         if len(msg) > MAX_MSG_LEN:
             msg = msg[: MAX_MSG_LEN - 3] + "..."
-        rule_short = strip_rule_prefix(f["rule"])
-        loc = _render_link(f["file"], f["line"], ctx["repo"], ctx["sha"], ctx["server"])
+        rule_short = _escape_markdown_cell(strip_rule_prefix(f["rule"]))
+        loc = _escape_markdown_cell(
+            _render_link(f["file"], f["line"], ctx["repo"], ctx["sha"], ctx["server"])
+        )
         out.append(f"| {label} | `{rule_short}` | {loc} | {msg} |")
     return out
+
+
+def _escape_markdown_cell(value: object) -> str:
+    """Keep untrusted text on one row and escape table delimiters."""
+    return (
+        str(value)
+        .replace("\\", "\\\\")
+        .replace("|", "\\|")
+        .replace("\r", " ")
+        .replace("\n", " ")
+    )
 
 
 def _print_console(

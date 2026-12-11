@@ -7,8 +7,8 @@ configured through the environment. Run with
 ``python3 -m unittest discover -s tests``.
 """
 
-import importlib.util
 import html
+import importlib.util
 import io
 import json
 import os
@@ -166,7 +166,6 @@ class AnnotateTest(unittest.TestCase):
             [line for line in true_lines if not line.startswith(ANNOTATION_PREFIXES)],
         )
 
-    @unittest.expectedFailure
     def test_untrusted_text_stays_inside_four_markdown_cells(self) -> None:
         mod = load_summary_module()
         sarif = {
@@ -197,40 +196,105 @@ class AnnotateTest(unittest.TestCase):
             for line in mod._render_findings_table(
                 findings, {"top_n": 10, "repo": "", "sha": "", "server": ""}
             )
-            if line.startswith("| ") and not line.startswith("| ---")
+            if line.startswith("| ")
+            and not line.startswith("| ---")
+            and not line.startswith("| Severity")
         ]
         self.assertEqual(len(rows), 1)
         self.assertEqual(len(re.findall(r"(?<!\\)\|", rows[0])), 5)
         self.assertNotRegex(rows[0], r"[\r\n]")
 
-    @unittest.expectedFailure
     def test_untrusted_line_number_cannot_emit_an_extra_workflow_command(self) -> None:
         mod = load_summary_module()
-        finding = {
-            "rule": "x",
-            "level": "error",
-            "msg": "message",
-            "file": "workflow.yml",
-            "line": "1\n::error::pwn",
-            "endline": "1\n::error::pwn",
+        sarif = {
+            "runs": [
+                {
+                    "results": [
+                        {
+                            "ruleId": "x",
+                            "level": "error",
+                            "message": {"text": "message"},
+                            "locations": [
+                                {
+                                    "physicalLocation": {
+                                        "artifactLocation": {"uri": "workflow.yml"},
+                                        "region": {"startLine": "1\n::error::pwn"},
+                                    }
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ]
         }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.sarif"
+            path.write_text(json.dumps(sarif), encoding="utf-8")
+            findings, _, _ = mod._load_findings(path)
         output = io.StringIO()
         with redirect_stdout(output):
-            mod._emit_annotations([finding], 10)
+            mod._emit_annotations(findings, 10)
         annotations = [
             line for line in output.getvalue().splitlines() if line.startswith("::")
         ]
         self.assertEqual(len(annotations), 1)
 
-    @unittest.expectedFailure
     def test_excessively_nested_json_is_rejected(self) -> None:
         mod = load_summary_module()
-        data = '{"unused":' + "[" * 10_000 + "0" + "]" * 10_000 + "}"
+        for depth in (129, 1500, 10_000):
+            data = '{"unused":' + "[" * depth + "0" + "]" * depth + "}"
+            with self.subTest(depth=depth), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "report.sarif"
+                path.write_text(data, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    mod._load_findings(path)
+
+    def test_brackets_in_json_strings_do_not_count_as_nesting(self) -> None:
+        mod = load_summary_module()
+        sarif = {
+            "runs": [{"results": [{"ruleId": "x", "message": {"text": "[]" * 150}}]}]
+        }
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "report.sarif"
-            path.write_text(data, encoding="utf-8")
-            with self.assertRaises(ValueError):
-                mod._load_findings(path)
+            path.write_text(json.dumps(sarif), encoding="utf-8")
+            findings, _, _ = mod._load_findings(path)
+        self.assertEqual(len(findings), 1)
+
+    def test_wrong_json_shapes_raise_value_error(self) -> None:
+        mod = load_summary_module()
+        test_data: tuple[object, ...] = ([], {"runs": [1]}, {"runs": [None]}, None)
+        for data in test_data:
+            with self.subTest(data=data), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "report.sarif"
+                path.write_text(json.dumps(data), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    mod._load_findings(path)
+
+    def test_rule_metadata_does_not_carry_between_runs(self) -> None:
+        mod = load_summary_module()
+        sarif = {
+            "runs": [
+                {
+                    "tool": {
+                        "driver": {
+                            "rules": [
+                                {
+                                    "id": "x",
+                                    "defaultConfiguration": {"level": "error"},
+                                }
+                            ]
+                        }
+                    }
+                },
+                {"results": [{"ruleId": "x", "message": {"text": "later run"}}]},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.sarif"
+            path.write_text(json.dumps(sarif), encoding="utf-8")
+            findings, _, _ = mod._load_findings(path)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["level"], "warning")
 
     @unittest.expectedFailure
     def test_code_labels_escape_markdown_punctuation_and_preserve_links(self) -> None:
@@ -245,9 +309,7 @@ class AnnotateTest(unittest.TestCase):
                             "locations": [
                                 {
                                     "physicalLocation": {
-                                        "artifactLocation": {
-                                            "uri": r"dir/a\*b]c.yml"
-                                        }
+                                        "artifactLocation": {"uri": r"dir/a\*b]c.yml"}
                                     }
                                 }
                             ],
@@ -277,9 +339,7 @@ class AnnotateTest(unittest.TestCase):
         )
         self.assertIn(
             "[<code>a&#x5C;&#x2A;b&#x5D;c&#x2E;yml</code>]"
-            "(https://github.com/org/repo/blob/"
-            + "a" * 40
-            + "/dir/a%5C%2Ab%5Dc.yml)",
+            "(https://github.com/org/repo/blob/" + "a" * 40 + "/dir/a%5C%2Ab%5Dc.yml)",
             row,
         )
 

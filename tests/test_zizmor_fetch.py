@@ -941,46 +941,76 @@ class WheelSelectionTests(unittest.TestCase):
         with self.assertRaises(mod.FetchError):
             mod.select_wheel(lock, VERSION, "Linux", "X64")
 
+    def test_control_characters_in_rejected_url_are_escaped(self) -> None:
+        mod = load()
+        url = (
+            "https://files.pythonhosted.org/\n::add-mask::secret\n/"
+            f"zizmor-{VERSION}-py3-none-manylinux_2_28_x86_64.whl"
+        )
+        lock = self.lock.replace(
+            "https://files.pythonhosted.org/packages/aa/bb/",
+            "https://files.pythonhosted.org/\\n::add-mask::secret\\n/",
+        )
+        with self.assertRaises(mod.FetchError) as raised:
+            mod.select_wheel(lock, VERSION, "Linux", "X64")
+        self.assertNotIn("\n", str(raised.exception))
+        self.assertIn("\\n::add-mask::secret\\n", str(raised.exception))
+        self.assertIn(url.replace("\n", "\\n"), str(raised.exception))
+
+    def test_control_characters_in_wrong_host_url_are_escaped(self) -> None:
+        mod = load()
+        lock = self.lock.replace(
+            "https://files.pythonhosted.org/packages/aa/bb/",
+            "https://evil.example.invalid/\\n::add-mask::secret\\n/",
+        )
+        with self.assertRaises(mod.FetchError) as raised:
+            mod.select_wheel(lock, VERSION, "Linux", "X64")
+        self.assertNotIn("\n", str(raised.exception))
+        self.assertIn("\\n::add-mask::secret\\n", str(raised.exception))
+
     def test_refuses_plain_http(self) -> None:
         mod = load()
         lock = self.lock.replace("https://files", "http://files")
         with self.assertRaises(mod.FetchError):
             mod.select_wheel(lock, VERSION, "Linux", "X64")
 
-    @unittest.expectedFailure
     def test_malformed_lock_shapes_raise_fetch_error(self) -> None:
         mod = load()
         invalid_locks = (
             "package = 1",
             'package = ["x"]',
             "[[package]]\nname = 'zizmor'\nversion = '1.31.1'\nwheels = 'x'\n",
+            "[[package]]\nname = 'zizmor'\nversion = '1.31.1'\nwheels = ['x']\n",
         )
         for lock in invalid_locks:
             with self.subTest(lock=lock):
                 with self.assertRaises(mod.FetchError):
                     mod.select_wheel(lock, VERSION, "Linux", "X64")
 
-    @unittest.expectedFailure
     def test_trailing_newline_is_not_accepted_in_pin_values(self) -> None:
         mod = load()
-        lock = self.lock.replace(
-            "manylinux_2_28_x86_64.whl",
-            "manylinux_2_28_x86_64.whl\\n",
-        ).replace(
-            hashlib.sha256(make_wheel()).hexdigest(),
-            hashlib.sha256(make_wheel()).hexdigest() + "\\n",
+        digest = hashlib.sha256(make_wheel()).hexdigest()
+        locks = (
+            self.lock.replace(
+                "manylinux_2_28_x86_64.whl",
+                "manylinux_2_28_x86_64.whl\\n",
+            ),
+            self.lock.replace(digest, digest + "\\n"),
         )
-        with self.assertRaises(mod.FetchError):
-            mod.select_wheel(lock, VERSION, "Linux", "X64")
+        for lock in locks:
+            lock = "\n".join(
+                line for line in lock.splitlines() if "musllinux" not in line
+            )
+            with self.subTest(lock=lock):
+                with self.assertRaises(mod.FetchError):
+                    mod.select_wheel(lock, VERSION, "Linux", "X64")
 
-    @unittest.expectedFailure
     def test_nested_toml_recursion_is_a_fetch_error(self) -> None:
         mod = load()
         lock = "unused = " + "[" * 1500 + "0" + "]" * 1500
         with self.assertRaises(mod.FetchError):
             mod.select_wheel(lock, VERSION, "Linux", "X64")
 
-    @unittest.expectedFailure
     def test_oversized_toml_integer_is_a_fetch_error(self) -> None:
         mod = load()
         lock = "unused = " + "1" * 4301
@@ -1043,7 +1073,6 @@ class ExtractTests(unittest.TestCase):
         with self.assertRaises(mod.FetchError):
             mod.extract_from_wheel(wheel, VERSION, self.bindir)
 
-    @unittest.expectedFailure
     def test_encrypted_wheel_is_reported_as_fetch_error(self) -> None:
         mod = load()
         wheel = self.root / "encrypted.whl"
@@ -1056,7 +1085,6 @@ class ExtractTests(unittest.TestCase):
         with self.assertRaises(mod.FetchError):
             mod.extract_from_wheel(wheel, VERSION, self.bindir)
 
-    @unittest.expectedFailure
     def test_unknown_wheel_compression_is_reported_as_fetch_error(self) -> None:
         mod = load()
         wheel = self.root / "unknown-compression.whl"

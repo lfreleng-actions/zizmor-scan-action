@@ -277,6 +277,22 @@ When the retries run out, the step fails the same way.
 - **Least privilege.** The example workflows audit under `contents: read`
   and upload the SARIF from a job that holds `security-events: write`.
 
+## Fuzzing
+
+The harnesses fuzz SARIF summary rendering, `uv.lock` wheel selection,
+and archive extraction. Manual fuzzing supports CPython 3.12 through
+3.14. The project has no Atheris dependency; install it separately.
+For example, run a finite fuzzing session with:
+
+```shell
+python3 -m pip install atheris
+python3 tests/fuzz/fuzz_sarif_summary.py -runs=1000
+```
+
+Use the corresponding `fuzz_uv_lock_wheel.py` or `fuzz_archives.py`
+script for the other targets. The unit suite replays their seeds without
+the fuzzer runtime.
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
