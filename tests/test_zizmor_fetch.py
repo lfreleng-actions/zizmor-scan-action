@@ -947,6 +947,46 @@ class WheelSelectionTests(unittest.TestCase):
         with self.assertRaises(mod.FetchError):
             mod.select_wheel(lock, VERSION, "Linux", "X64")
 
+    @unittest.expectedFailure
+    def test_malformed_lock_shapes_raise_fetch_error(self) -> None:
+        mod = load()
+        invalid_locks = (
+            "package = 1",
+            'package = ["x"]',
+            "[[package]]\nname = 'zizmor'\nversion = '1.31.1'\nwheels = 'x'\n",
+        )
+        for lock in invalid_locks:
+            with self.subTest(lock=lock):
+                with self.assertRaises(mod.FetchError):
+                    mod.select_wheel(lock, VERSION, "Linux", "X64")
+
+    @unittest.expectedFailure
+    def test_trailing_newline_is_not_accepted_in_pin_values(self) -> None:
+        mod = load()
+        lock = self.lock.replace(
+            "manylinux_2_28_x86_64.whl",
+            "manylinux_2_28_x86_64.whl\\n",
+        ).replace(
+            hashlib.sha256(make_wheel()).hexdigest(),
+            hashlib.sha256(make_wheel()).hexdigest() + "\\n",
+        )
+        with self.assertRaises(mod.FetchError):
+            mod.select_wheel(lock, VERSION, "Linux", "X64")
+
+    @unittest.expectedFailure
+    def test_nested_toml_recursion_is_a_fetch_error(self) -> None:
+        mod = load()
+        lock = "unused = " + "[" * 1500 + "0" + "]" * 1500
+        with self.assertRaises(mod.FetchError):
+            mod.select_wheel(lock, VERSION, "Linux", "X64")
+
+    @unittest.expectedFailure
+    def test_oversized_toml_integer_is_a_fetch_error(self) -> None:
+        mod = load()
+        lock = "unused = " + "1" * 4301
+        with self.assertRaises(mod.FetchError):
+            mod.select_wheel(lock, VERSION, "Linux", "X64")
+
 
 class ExtractTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -1000,6 +1040,32 @@ class ExtractTests(unittest.TestCase):
         mod = load()
         wheel = self.root / "zizmor.whl"
         wheel.write_bytes(make_wheel(version="0.0.1"))
+        with self.assertRaises(mod.FetchError):
+            mod.extract_from_wheel(wheel, VERSION, self.bindir)
+
+    @unittest.expectedFailure
+    def test_encrypted_wheel_is_reported_as_fetch_error(self) -> None:
+        mod = load()
+        wheel = self.root / "encrypted.whl"
+        content = bytearray(make_wheel())
+        local = content.find(b"PK\x03\x04")
+        central = content.find(b"PK\x01\x02")
+        struct.pack_into("<H", content, local + 6, 1)
+        struct.pack_into("<H", content, central + 8, 1)
+        wheel.write_bytes(content)
+        with self.assertRaises(mod.FetchError):
+            mod.extract_from_wheel(wheel, VERSION, self.bindir)
+
+    @unittest.expectedFailure
+    def test_unknown_wheel_compression_is_reported_as_fetch_error(self) -> None:
+        mod = load()
+        wheel = self.root / "unknown-compression.whl"
+        content = bytearray(make_wheel())
+        local = content.find(b"PK\x03\x04")
+        central = content.find(b"PK\x01\x02")
+        struct.pack_into("<H", content, local + 8, 99)
+        struct.pack_into("<H", content, central + 10, 99)
+        wheel.write_bytes(content)
         with self.assertRaises(mod.FetchError):
             mod.extract_from_wheel(wheel, VERSION, self.bindir)
 
