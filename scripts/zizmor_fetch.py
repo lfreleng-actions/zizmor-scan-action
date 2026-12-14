@@ -60,6 +60,7 @@ import zipfile
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
+from typing import cast
 
 from zizmor_transfer import (
     FetchError,
@@ -154,9 +155,11 @@ def select_wheel(
     packages = lock.get("package", [])
     if not isinstance(packages, list):
         raise FetchError("uv.lock package field is not an array")
-    if any(not isinstance(package, dict) for package in packages):
+    package_entries = cast(list[object], packages)
+    if any(not isinstance(package, dict) for package in package_entries):
         raise FetchError("uv.lock package entries must be tables")
-    pinned = next((p for p in packages if p.get("name") == "zizmor"), None)
+    package_tables = cast(list[dict[str, object]], package_entries)
+    pinned = next((p for p in package_tables if p.get("name") == "zizmor"), None)
     if pinned is None:
         raise FetchError("uv.lock does not pin zizmor")
     if pinned.get("version") != version:
@@ -170,10 +173,12 @@ def select_wheel(
     wheels = pinned.get("wheels", [])
     if not isinstance(wheels, list):
         raise FetchError("uv.lock zizmor wheels field is not an array")
-    if any(not isinstance(wheel, dict) for wheel in wheels):
+    wheel_entries = cast(list[object], wheels)
+    if any(not isinstance(wheel, dict) for wheel in wheel_entries):
         raise FetchError("uv.lock wheel entries must be tables")
+    wheel_tables = cast(list[dict[str, object]], wheel_entries)
     for pattern in patterns:
-        for wheel in wheels:
+        for wheel in wheel_tables:
             url = wheel.get("url")
             if not isinstance(url, str) or not pattern.search(url.rsplit("/", 1)[-1]):
                 continue

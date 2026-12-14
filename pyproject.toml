@@ -64,6 +64,6 @@ ignore = [
 # against 3.11, the floor requires-python sets.
 pythonVersion = "3.11"
 pythonPlatform = "All"
-typeCheckingMode = "standard"
+typeCheckingMode = "strict"
 # Same directories as the hook's args, so editors and bare runs match it.
 include = ["scripts"]

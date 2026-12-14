@@ -38,7 +38,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
@@ -263,7 +263,7 @@ class _DeadlineExceeded(BaseException):
 
 
 @contextlib.contextmanager
-def wall_clock_limit(seconds: float) -> Iterator[None]:
+def wall_clock_limit(seconds: float) -> Generator[None, None, None]:
     """Interrupt the block with :class:`_DeadlineExceeded` after ``seconds``.
 
     A socket timeout restarts on every read, so a server that sends a byte
