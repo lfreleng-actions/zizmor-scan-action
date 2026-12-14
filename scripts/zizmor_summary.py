@@ -30,7 +30,7 @@ import sys
 from collections import Counter
 from pathlib import Path
 from posixpath import basename
-from typing import Any
+from typing import Any, cast
 from urllib.parse import quote
 
 LEVEL_LABEL = {
@@ -93,7 +93,7 @@ def _render_link(file: str, line: int | None, repo: str, sha: str, server: str) 
     return f"[{code_label}]({url})"
 
 
-def _result_level(result: dict[str, Any], meta: dict[str, Any]) -> str:
+def _result_level(result: dict[str, object], meta: dict[str, object]) -> str:
     """Resolve a result's level, falling back to the rule default."""
     level = result.get("level")
     if level:
@@ -102,37 +102,37 @@ def _result_level(result: dict[str, Any], meta: dict[str, Any]) -> str:
     return _sarif_text(default_cfg.get("level", "warning"))
 
 
-def _as_mapping(value: Any, field: str) -> dict[str, Any]:
+def _as_mapping(value: object, field: str) -> dict[str, object]:
     if value is None:
         return {}
     if not isinstance(value, dict):
         raise ValueError(f"SARIF {field} must be an object")
-    return value
+    return cast(dict[str, object], value)
 
 
-def _as_list(value: Any, field: str) -> list[Any]:
+def _as_list(value: object, field: str) -> list[object]:
     if value is None:
         return []
     if not isinstance(value, list):
         raise ValueError(f"SARIF {field} must be an array")
-    return value
+    return cast(list[object], value)
 
 
-def _sarif_text(value: Any) -> str:
+def _sarif_text(value: object) -> str:
     text = str(value)
     if any(0xD800 <= ord(char) <= 0xDFFF for char in text):
         raise ValueError("SARIF text contains an unpaired surrogate")
     return text
 
 
-def _line_number(value: Any) -> int | None:
+def _line_number(value: object) -> int | None:
     if type(value) is int and value > 0:
         return value
     return None
 
 
 def _result_location(
-    result: dict[str, Any],
+    result: dict[str, object],
 ) -> tuple[str, int | None, int | None]:
     """Extract (file, line, endline) from a SARIF result."""
     locations = _as_list(result.get("locations"), "locations")
@@ -180,14 +180,14 @@ def _load_findings(
 
     if not isinstance(data, dict):
         raise ValueError("SARIF document must be an object")
-    document = _as_mapping(data, "document")
+    document = cast(dict[str, object], data)
     runs = _as_list(document.get("runs", []), "runs")
     findings: list[Finding] = []
     for raw_run in runs:
         if not isinstance(raw_run, dict):
             raise ValueError("SARIF run must be an object")
-        rule_meta: dict[str, Any] = {}
-        run = _as_mapping(raw_run, "run")
+        rule_meta: dict[str, dict[str, object]] = {}
+        run = cast(dict[str, object], raw_run)
         tool = _as_mapping(run.get("tool"), "tool")
         driver = _as_mapping(tool.get("driver"), "driver")
         rules = _as_list(driver.get("rules"), "rules")
@@ -198,7 +198,7 @@ def _load_findings(
         for raw_result in results:
             if not isinstance(raw_result, dict):
                 raise ValueError("SARIF result must be an object")
-            result = _as_mapping(raw_result, "result")
+            result = cast(dict[str, object], raw_result)
             rid = _sarif_text(result.get("ruleId", "?"))
             level = _result_level(result, rule_meta.get(rid) or {})
             message = _as_mapping(result.get("message"), "message")
@@ -395,7 +395,7 @@ def _emit_annotations(findings: list[Finding], top_n: int) -> None:
     """
     for f in findings[:top_n]:
         cmd = WARN_CMD.get(f["level"], "warning")
-        parts = []
+        parts: list[str] = []
         if f["file"]:
             parts.append(f"file={_escape_wf_property(f['file'])}")
         if f["line"]:
