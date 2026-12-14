@@ -49,11 +49,13 @@ puts the audited workspace on the path.
 """
 
 import gzip
+import lzma
 import os
 import re
 import sys
 import tarfile
 import tomllib
+import unicodedata
 import zipfile
 import zlib
 from dataclasses import dataclass
@@ -85,15 +87,15 @@ RELEASE_ASSETS = {
 # takes the manylinux wheel; musllinux is the fallback for the rest.
 WHEEL_PLATFORMS = {
     ("Linux", "X64"): (
-        re.compile(r"-manylinux[0-9a-z_]*_x86_64\.whl$"),
-        re.compile(r"-musllinux[0-9a-z_]*_x86_64\.whl$"),
+        re.compile(r"-manylinux[0-9a-z_]*_x86_64\.whl\Z"),
+        re.compile(r"-musllinux[0-9a-z_]*_x86_64\.whl\Z"),
     ),
     ("Linux", "ARM64"): (
-        re.compile(r"-manylinux[0-9a-z_]*_aarch64\.whl$"),
-        re.compile(r"-musllinux[0-9a-z_]*_aarch64\.whl$"),
+        re.compile(r"-manylinux[0-9a-z_]*_aarch64\.whl\Z"),
+        re.compile(r"-musllinux[0-9a-z_]*_aarch64\.whl\Z"),
     ),
-    ("macOS", "X64"): (re.compile(r"-macosx_[0-9]+_[0-9]+_x86_64\.whl$"),),
-    ("macOS", "ARM64"): (re.compile(r"-macosx_[0-9]+_[0-9]+_arm64\.whl$"),),
+    ("macOS", "X64"): (re.compile(r"-macosx_[0-9]+_[0-9]+_x86_64\.whl\Z"),),
+    ("macOS", "ARM64"): (re.compile(r"-macosx_[0-9]+_[0-9]+_arm64\.whl\Z"),),
 }
 
 SHA256_DIGEST = re.compile(r"^sha256:([0-9a-f]{64})$")
@@ -142,9 +144,18 @@ def select_wheel(
 ) -> tuple[str, str]:
     """Return the pinned wheel URL and SHA-256 digest for a platform."""
     try:
-        packages = tomllib.loads(lock_text).get("package", [])
+        lock = tomllib.loads(lock_text)
     except tomllib.TOMLDecodeError as exc:
         raise FetchError(f"uv.lock is not valid TOML: {exc}") from exc
+    except RecursionError as exc:
+        raise FetchError("uv.lock exceeds the TOML parser nesting limit") from exc
+    except ValueError as exc:
+        raise FetchError(f"uv.lock is not valid TOML: {exc}") from exc
+    packages = lock.get("package", [])
+    if not isinstance(packages, list):
+        raise FetchError("uv.lock package field is not an array")
+    if any(not isinstance(package, dict) for package in packages):
+        raise FetchError("uv.lock package entries must be tables")
     pinned = next((p for p in packages if p.get("name") == "zizmor"), None)
     if pinned is None:
         raise FetchError("uv.lock does not pin zizmor")
@@ -156,17 +167,30 @@ def select_wheel(
     patterns = WHEEL_PLATFORMS.get((system, arch))
     if patterns is None:
         raise FetchError(f"no PyPI wheel for {system}/{arch}")
-    wheels = [w for w in pinned.get("wheels", []) if isinstance(w.get("url"), str)]
+    wheels = pinned.get("wheels", [])
+    if not isinstance(wheels, list):
+        raise FetchError("uv.lock zizmor wheels field is not an array")
+    if any(not isinstance(wheel, dict) for wheel in wheels):
+        raise FetchError("uv.lock wheel entries must be tables")
     for pattern in patterns:
         for wheel in wheels:
-            if not pattern.search(wheel["url"]):
+            url = wheel.get("url")
+            if not isinstance(url, str) or not pattern.search(url.rsplit("/", 1)[-1]):
                 continue
-            url = wheel["url"]
             if not url.startswith(PYPI_FILE_HOST):
-                raise FetchError(f"uv.lock wheel is not on {PYPI_FILE_HOST}: {url}")
-            match = SHA256_DIGEST.match(str(wheel.get("hash", "")))
+                raise FetchError(f"uv.lock wheel is not on {PYPI_FILE_HOST}: {url!r}")
+            if any(
+                char.isspace() or unicodedata.category(char) == "Cc" for char in url
+            ):
+                raise FetchError(
+                    f"uv.lock wheel URL contains whitespace or controls: {url!r}"
+                )
+            digest = wheel.get("hash")
+            if not isinstance(digest, str):
+                raise FetchError(f"uv.lock wheel has no sha256 digest: {url!r}")
+            match = SHA256_DIGEST.fullmatch(digest)
             if match is None:
-                raise FetchError(f"uv.lock wheel has no sha256 digest: {url}")
+                raise FetchError(f"uv.lock wheel has no sha256 digest: {url!r}")
             return url, match.group(1)
     raise FetchError(f"uv.lock has no zizmor {version} wheel for {system}/{arch}")
 
@@ -195,7 +219,14 @@ def extract_from_tarball(archive: Path, bindir: Path) -> Path:
                     handle = tar.extractfile(member)
                     if handle is not None:
                         return install(handle.read(), bindir)
-    except (tarfile.TarError, EOFError, gzip.BadGzipFile, zlib.error) as exc:
+    except (
+        tarfile.TarError,
+        EOFError,
+        gzip.BadGzipFile,
+        ValueError,
+        RecursionError,
+        zlib.error,
+    ) as exc:
         raise VerificationError(
             f"{archive.name} is not a readable tarball: {exc}"
         ) from exc
@@ -210,7 +241,16 @@ def extract_from_wheel(wheel: Path, version: str, bindir: Path) -> Path:
             return install(archive.read(member), bindir)
     except KeyError:
         raise FetchError(f"{BINARY_NAME} binary not found in {wheel.name}") from None
-    except zipfile.BadZipFile as exc:
+    except (
+        EOFError,
+        OSError,
+        UnicodeDecodeError,
+        lzma.LZMAError,
+        RuntimeError,
+        NotImplementedError,
+        zlib.error,
+        zipfile.BadZipFile,
+    ) as exc:
         raise FetchError(f"{wheel.name} is not a readable wheel: {exc}") from exc
 
 

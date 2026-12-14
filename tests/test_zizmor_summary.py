@@ -7,13 +7,19 @@ configured through the environment. Run with
 ``python3 -m unittest discover -s tests``.
 """
 
+import html
+import importlib.util
+import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from types import ModuleType
 
 SCRIPT = Path(__file__).resolve().parent.parent / "scripts" / "zizmor_summary.py"
 
@@ -67,6 +73,14 @@ SARIF = {
 }
 
 ANNOTATION_PREFIXES = ("::warning", "::error", "::notice")
+
+
+def load_summary_module() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("zizmor_summary", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class AnnotateTest(unittest.TestCase):
@@ -150,6 +164,227 @@ class AnnotateTest(unittest.TestCase):
         self.assertEqual(
             false_lines,
             [line for line in true_lines if not line.startswith(ANNOTATION_PREFIXES)],
+        )
+
+    def test_untrusted_text_stays_inside_four_markdown_cells(self) -> None:
+        mod = load_summary_module()
+        sarif = {
+            "runs": [
+                {
+                    "results": [
+                        {
+                            "ruleId": "x|y",
+                            "message": {"text": "a\rb"},
+                            "locations": [
+                                {
+                                    "physicalLocation": {
+                                        "artifactLocation": {"uri": "a|b.yml"}
+                                    }
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.sarif"
+            path.write_text(json.dumps(sarif), encoding="utf-8")
+            findings, _, _ = mod._load_findings(path)
+        rows = [
+            line
+            for line in mod._render_findings_table(
+                findings, {"top_n": 10, "repo": "", "sha": "", "server": ""}
+            )
+            if line.startswith("| ")
+            and not line.startswith("| ---")
+            and not line.startswith("| Severity")
+        ]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(re.findall(r"(?<!\\)\|", rows[0])), 5)
+        self.assertNotRegex(rows[0], r"[\r\n]")
+
+    def test_code_labels_preserve_backslashes(self) -> None:
+        mod = load_summary_module()
+        sarif = {
+            "runs": [
+                {
+                    "results": [
+                        {
+                            "ruleId": r"zizmor/rule\name",
+                            "message": {"text": "message"},
+                            "locations": [
+                                {
+                                    "physicalLocation": {
+                                        "artifactLocation": {
+                                            "uri": r"directory/a\b.yml"
+                                        }
+                                    }
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.sarif"
+            path.write_text(json.dumps(sarif), encoding="utf-8")
+            findings, _, _ = mod._load_findings(path)
+        rows = mod._render_findings_table(
+            findings,
+            {
+                "top_n": 10,
+                "repo": "org/repo",
+                "sha": "a" * 40,
+                "server": "https://github.com",
+            },
+        )
+        self.assertIn("<code>rule&#x5C;name</code>", rows[-1])
+        self.assertIn("[<code>a&#x5C;b&#x2E;yml</code>](", rows[-1])
+
+    def test_untrusted_line_number_cannot_emit_an_extra_workflow_command(self) -> None:
+        mod = load_summary_module()
+        sarif = {
+            "runs": [
+                {
+                    "results": [
+                        {
+                            "ruleId": "x",
+                            "level": "error",
+                            "message": {"text": "message"},
+                            "locations": [
+                                {
+                                    "physicalLocation": {
+                                        "artifactLocation": {"uri": "workflow.yml"},
+                                        "region": {"startLine": "1\n::error::pwn"},
+                                    }
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.sarif"
+            path.write_text(json.dumps(sarif), encoding="utf-8")
+            findings, _, _ = mod._load_findings(path)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            mod._emit_annotations(findings, 10)
+        annotations = [
+            line for line in output.getvalue().splitlines() if line.startswith("::")
+        ]
+        self.assertEqual(len(annotations), 1)
+
+    def test_excessively_nested_json_is_rejected(self) -> None:
+        mod = load_summary_module()
+        for depth in (129, 1500, 10_000):
+            data = '{"unused":' + "[" * depth + "0" + "]" * depth + "}"
+            with self.subTest(depth=depth), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "report.sarif"
+                path.write_text(data, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    mod._load_findings(path)
+
+    def test_brackets_in_json_strings_do_not_count_as_nesting(self) -> None:
+        mod = load_summary_module()
+        sarif = {
+            "runs": [{"results": [{"ruleId": "x", "message": {"text": "[]" * 150}}]}]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.sarif"
+            path.write_text(json.dumps(sarif), encoding="utf-8")
+            findings, _, _ = mod._load_findings(path)
+        self.assertEqual(len(findings), 1)
+
+    def test_wrong_json_shapes_raise_value_error(self) -> None:
+        mod = load_summary_module()
+        test_data: tuple[object, ...] = (
+            [],
+            {"runs": [1]},
+            {"runs": [None]},
+            None,
+            {"runs": [{"results": [None]}]},
+        )
+        for data in test_data:
+            with self.subTest(data=data), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "report.sarif"
+                path.write_text(json.dumps(data), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    mod._load_findings(path)
+
+    def test_rule_metadata_does_not_carry_between_runs(self) -> None:
+        mod = load_summary_module()
+        sarif = {
+            "runs": [
+                {
+                    "tool": {
+                        "driver": {
+                            "rules": [
+                                {
+                                    "id": "x",
+                                    "defaultConfiguration": {"level": "error"},
+                                }
+                            ]
+                        }
+                    }
+                },
+                {"results": [{"ruleId": "x", "message": {"text": "later run"}}]},
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.sarif"
+            path.write_text(json.dumps(sarif), encoding="utf-8")
+            findings, _, _ = mod._load_findings(path)
+        self.assertEqual(len(findings), 1)
+        self.assertEqual(findings[0]["level"], "warning")
+
+    def test_code_labels_escape_markdown_punctuation_and_preserve_links(self) -> None:
+        mod = load_summary_module()
+        sarif = {
+            "runs": [
+                {
+                    "results": [
+                        {
+                            "ruleId": "zizmor/rule*name*",
+                            "message": {"text": "message"},
+                            "locations": [
+                                {
+                                    "physicalLocation": {
+                                        "artifactLocation": {"uri": r"dir/a\*b]c.yml"}
+                                    }
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ]
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.sarif"
+            path.write_text(json.dumps(sarif), encoding="utf-8")
+            findings, _, _ = mod._load_findings(path)
+        rows = mod._render_findings_table(
+            findings,
+            {
+                "top_n": 10,
+                "repo": "org/repo",
+                "sha": "a" * 40,
+                "server": "https://github.com",
+            },
+        )
+        row = rows[-1]
+        labels = re.findall(r"<code>(.*?)</code>", row)
+        self.assertEqual(
+            [html.unescape(label) for label in labels],
+            ["rule*name*", r"a\*b]c.yml"],
+        )
+        self.assertIn(
+            "[<code>a&#x5C;&#x2A;b&#x5D;c&#x2E;yml</code>]"
+            "(https://github.com/org/repo/blob/" + "a" * 40 + "/dir/a%5C%2Ab%5Dc.yml)",
+            row,
         )
 
 
